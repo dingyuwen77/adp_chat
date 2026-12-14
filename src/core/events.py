@@ -30,16 +30,26 @@ _EVENTS = {
     "message.recovered": ("success", "WARNING", "message_store"),
     "message.cleanup.completed": ("success", "INFO", "message_store"),
     "message.cleanup.failed": ("failed", "WARNING", "message_store"),
+    "wecom.inbound.event": ("success", "INFO", "wecom_gateway"),
+    "wecom.inbound.unsupported": ("rejected", "WARNING", "wecom_gateway"),
+    "media.download.started": ("start", "INFO", "wecom_gateway"),
+    "media.download.completed": ("success", "INFO", "wecom_gateway"),
+    "media.upload.started": ("start", "INFO", "adp_client"),
+    "media.upload.completed": ("success", "INFO", "adp_client"),
+    "media.prepare.failed": ("failed", "WARNING", "wecom_gateway"),
+    "media.cleanup.blocked": ("failed", "WARNING", "message_store"),
 }
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_\-:.]{1,128}\Z")
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
 _NUMBER_FIELDS = {"attempt", "duration_ms", "http_status"}
 _ID_FIELDS = {"provider_request_id", "provider_trace_id", "record_id", "error_code", "error_stage"}
-_COUNTS = {"reply_chars", "reply_method", "queue_depth", "removed", "accepted_parts", "total_parts"}
+_COUNTS = {"reply_chars", "reply_method", "queue_depth", "removed", "accepted_parts", "total_parts",
+           "size_bytes", "blocked_objects"}
 _OPTIONS = {
     "source": {"test_fixture", "wecom_callback", "simulated", "fake_http", "wecom_api", "recovery"},
     "admission_decision": {"ACCEPTED", "USER_BUSY"},
-    "release_reason": {"ADP_SUCCEEDED", "ADP_REJECTED", "ADP_UNKNOWN"},
+    "release_reason": {"ADP_SUCCEEDED", "ADP_REJECTED", "ADP_UNKNOWN", "PREPARE_FAILED"},
+    "action": {"acknowledged", "detected", "missing_media_id"},
     "event_type": {"adp", "notification"},
     "recovery_action": {"first_submission", "first_notification", "mark_unknown"},
 }
@@ -147,6 +157,14 @@ class GatewayEvents:
             "message.recovered": "重启恢复时处理未完成消息",
             "message.cleanup.completed": "消息清理完成",
             "message.cleanup.failed": "消息清理失败",
+            "wecom.inbound.event": "收到企业微信事件",
+            "wecom.inbound.unsupported": "收到当前网关无法处理的消息",
+            "media.download.started": "开始下载企微素材",
+            "media.download.completed": "企微素材下载并校验完成",
+            "media.upload.started": "开始上传媒体至 ADP 内置 COS",
+            "media.upload.completed": "ADP 内置 COS 对象已通过公开读取校验",
+            "media.prepare.failed": "入站消息准备失败，未发起 ADP 对话",
+            "media.cleanup.blocked": "COS 对象已到保留期，删除能力待验证",
         }
         if "duration_ms" in fields_out:
             fields_out["elapsed_ms"] = fields_out.pop("duration_ms")

@@ -21,6 +21,10 @@
 
 ### 继续企业微信集成
 
+全类型消息入站的实测结果和下一步见 [docs/integration-probe/01_集成探针运行与验收.md](integration-probe/01_集成探针运行与验收.md#阶段-0-进度与下一步)。文件收集的配置和验收步骤见 [docs/integration-probe/02_ADP测试工作流.md](integration-probe/02_ADP测试工作流.md)。
+
+接续多类型入站开发时，先读[最新状态和续办步骤](wecom-integration/03_多类型入站与媒体转发.md#下一轮开发从这里接续)，再按同页配置及验收步骤联调。
+
 1. [docs/wecom-integration/02_实施路线图.md](wecom-integration/02_实施路线图.md)：阶段 A～E 已交付证据与 F 真实联调剩余验收。
 2. [docs/wecom-integration/01_网关架构设计.md](wecom-integration/01_网关架构设计.md)：理解现有设计和不可盲目重试的边界。
 3. [docs/adp-chat/02_Docker部署与运维.md](adp-chat/02_Docker部署与运维.md)：阶段 F 的操作步骤与部署检查。
@@ -36,4 +40,4 @@
 
 ## 已确认的范围与限制
 
-当前包含单用户脚本/CLI/FastAPI 和企业微信网关两条运行路径；企业微信 A～E 已交付，F 已有单员工真实收发证据，但多员工真实端到端和公网旧 API 收口等事项仍未全部验收。Cosmos DB 日志上传、附件和群聊不属于当前已实现能力。健康检查成功不等于 ADP 或企业微信真实可用。
+当前包含单用户脚本/CLI/FastAPI 和企业微信网关两条运行路径。企业微信 A～E 已交付，F 有单员工文字真实收发证据。多类型网关的腾讯 COS 读写及企微客户端媒体端到端仍待验收。Cosmos DB 日志上传和群聊是后续范围。

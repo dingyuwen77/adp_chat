@@ -8,21 +8,41 @@ from functools import partial
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from adp.async_client import unknown_outcome
+from adp.async_client import ADPOutcome, unknown_outcome
+from adp.content_mapper import MEDIA_LABELS, contents_for
 from core.logging import log_adp_answer, log_writer_metrics
+from core.media_errors import MediaError
 from core.models import ChatError
 from core.outbound import OutboundProgress
+from wecom.models import MEDIA_KINDS
 from wecom.sender import SendOutcome, WeComSender, unknown_send
 
 
 _DISPATCH_BATCH = 64
 _MAINTENANCE_SECONDS = 60
+_PREPARE_NOTICES = {
+    "unsupported_message": "当前暂不支持这类消息。",
+    "media_disabled": "当前尚未开通附件转交。",
+    "media_expired": "附件已失效，请重新发送。",
+    "media_download_failed": "未能获取您发送的附件，请重新发送。",
+    "media_download_rejected": "企微素材未能下载，请重新发送。",
+    "media_size_limit": "附件大小超过允许范围，请调整后重新发送。",
+    "invalid_media_format": "当前暂不支持该附件格式，或文件格式校验失败。",
+    "media_mime_mismatch": "附件的内容与标注格式不一致，请重新发送原始文件。",
+    "unsafe_archive": "压缩文件超出安全检查范围，未转交 AI 助手。",
+    "cos_credential_rejected": "附件存储未能授权该文件，请联系管理员。",
+    "cos_upload_rejected": "附件上传被拒绝，未转交 AI 助手。",
+    "cos_upload_unknown": "附件存储结果暂时无法确认，未转交 AI 助手。请联系管理员核查。",
+    "cos_public_read_unavailable": "附件暂时无法生成可访问地址，未转交 AI 助手。",
+    "cos_integrity_mismatch": "附件存储后的内容校验失败，未转交 AI 助手。",
+    "media_prepare_timeout": "附件准备超时，未转交 AI 助手。",
+}
 
 
 class GatewayWorker:
     """按 SQLite 状态索引和当前执行位调度，出站前以版本事务认领。"""
 
-    def __init__(self, gateway, adp, *, sender=None):
+    def __init__(self, gateway, adp, *, sender=None, media=None):
         """依赖由lifespan持有，测试与真实出站使用同一状态机制。"""
         self.gateway, self.adp = gateway, adp
         self.store, self.logger = gateway.store, gateway.logger
@@ -33,6 +53,7 @@ class GatewayWorker:
         # 等待者持有强引用；员工无在途通知后自动释放锁，避免长期员工字典增长。
         self._send_locks = WeakValueDictionary()
         self.sender = sender
+        self.media = media
         self.failure = None
         self._event = asyncio.Event()
         self._loop = None
@@ -153,6 +174,10 @@ class GatewayWorker:
         """清理结果仅诊断，失败仍按既有存储Owner失败关闭，不靠日志恢复。"""
         try:
             removed, more = await self.store.purge_async()
+            blocked = await self.store.expire_assets()
+            if blocked:
+                self.events.emit("media.cleanup.blocked", error_code="delete_permission_unverified",
+                                 attributes={"removed": 0, "blocked_objects": blocked})
         except ChatError as exc:
             self.events.emit("message.cleanup.failed", error_stage="storage", error_code=exc.code)
             if exc.code == "storage_busy":
@@ -163,10 +188,18 @@ class GatewayWorker:
 
     async def _finish(self, record, outcome, *, duration_ms=None):
         """处理结果、一次待发送提示、本地释放同一原子提交，发送层后续独立处理。"""
+        label = MEDIA_LABELS.get(record.get("msg_type"))
+        completion, notification = None, outcome.notification
+        if label and outcome.state == "ADP_SUCCEEDED":
+            completion = f"{label}已成功转交 AI 助手，如有其他附件，请继续发送。"
+        elif label and outcome.state == "ADP_UNKNOWN":
+            notification = "本次附件转交结果暂时无法确认，请先核查结果，勿重复提交。"
+        elif label and outcome.state == "ADP_REJECTED":
+            notification = "附件未能成功转交 AI 助手，请稍后重试。"
         return await self.store.update_async(record["message_key"],
             expected_version=record["record_version"], adp_state=outcome.state,
             adp_result=asdict(outcome.result) if outcome.result is not None else None,
-            adp_error=outcome.error, notification=outcome.notification,
+            adp_error=outcome.error, notification=notification, completion_notice=completion,
             notification_kind=outcome.state, send_state="PENDING",
             on_commit=partial(self._after_result, outcome, duration_ms))
 
@@ -174,7 +207,8 @@ class GatewayWorker:
         """以已提交 ADP 结果发出诊断，即便等待者在提交期间取消。"""
         error = outcome.error or {}
         result = outcome.result
-        self.events.emit({"ADP_SUCCEEDED": "adp.completed", "ADP_REJECTED": "adp.rejected"}.get(outcome.state, "adp.unknown"),
+        self.events.emit({"ADP_SUCCEEDED": "adp.completed", "ADP_REJECTED": "adp.rejected",
+                          "PREPARE_FAILED": "media.prepare.failed"}.get(outcome.state, "adp.unknown"),
             saved, duration_ms=duration_ms, error_code=error.get("provider_code"), error_stage=error.get("code"),
             http_status=error.get("http_status"), provider_request_id=error.get("provider_request_id"),
             provider_trace_id=error.get("provider_trace_id"), record_id=result.record_id if result else None,
@@ -182,7 +216,7 @@ class GatewayWorker:
             attributes={"reply_method": result.reply_method if result else None})
         if outcome.state == "ADP_SUCCEEDED":
             self.events.emit("reply.persisted", saved, attributes={"reply_chars": len(outcome.notification)})
-            if self.gateway.config.log_answer:
+            if self.gateway.config.log_answer and saved["msg_type"] == "text":
                 log_adp_answer(self.logger, result, conversation_id=saved["conversation_id"],
                                message_key=saved["message_key"], request_id=saved["request_id"],
                                employee_id=saved["user_id"])
@@ -269,13 +303,20 @@ class GatewayWorker:
         """武装先落盘，取消/异常也保存UNKNOWN；任何路径都不再次调用ADP。"""
         armed = None
         try:
+            try:
+                contents = await self._prepare_contents(record)
+            except MediaError as failure:
+                notice = _PREPARE_NOTICES.get(failure.code, "附件准备失败，未转交 AI 助手。请联系管理员。")
+                await self._finish(record, ADPOutcome("PREPARE_FAILED", notice,
+                    error={"code": failure.code, "provider_code": failure.provider_code}))
+                return
             armed = await self.store.update_async(record["message_key"],
                 expected_version=record["record_version"], adp_state="ADP_SEND_ARMED", request_id=str(uuid4()))
             self.logger.info("adp_send_armed message_key=%s request_id=%s", armed["message_key"], armed["request_id"])
             self.events.emit("adp.submit_armed", armed, attempt=1)
             self.events.emit("adp.started", armed, attempt=1)
             started = perf_counter()
-            outcome = await self.adp.request(armed)
+            outcome = await self.adp.request({**armed, "contents": contents} if contents is not None else armed)
             await self._finish(armed, outcome, duration_ms=round((perf_counter() - started) * 1000, 3))
         except asyncio.CancelledError:
             # 异步写入已等待事务结束。读回落盘状态，再决定是否仍需 UNKNOWN。
@@ -301,6 +342,20 @@ class GatewayWorker:
                     self.failure = "storage_unavailable"
             else:
                 self.failure = "unexpected_error"
+
+    async def _prepare_contents(self, record):
+        """在 ADP 武装之前完成确定性映射；文本走已有请求入口。"""
+        kind = record.get("msg_type", "text")
+        if kind == "text":
+            return None
+        if kind == "unknown":
+            raise MediaError("unsupported_message")
+        asset = None
+        if kind in MEDIA_KINDS:
+            if self.media is None:
+                raise MediaError("media_disabled")
+            asset = await self.media.prepare(record)
+        return contents_for(record, asset, self.gateway.config.adp_attachment_mode)
 
     async def stop(self):
         """停止新调度，取消本地网络等待并保存UNKNOWN，再释放连接和目录。"""

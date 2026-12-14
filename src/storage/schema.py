@@ -3,15 +3,16 @@
 from .messages import storage_error
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ACTIVE = "adp_state IN ('RECEIVED', 'ADP_SEND_ARMED')"
 SEND_OPEN = "send_state IN ('PENDING', 'SEND_ARMED')"
 UNFINISHED = f"({ACTIVE} OR {SEND_OPEN})"
-RETENTION = (
+RETENTION_V1 = (
     "adp_state IN ('ADP_SUCCEEDED', 'ADP_REJECTED', 'REJECTED_USER_BUSY') "
     "AND send_state IN ('SEND_ACCEPTED', 'SEND_SIMULATED', 'SEND_FAILED')"
 )
-DDL = (
+RETENTION = RETENTION_V1.replace("'REJECTED_USER_BUSY'", "'REJECTED_USER_BUSY', 'PREPARE_FAILED'")
+DDL_V1 = (
     """CREATE TABLE gateway_owner (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         corp_id TEXT NOT NULL, agent_id INTEGER NOT NULL,
@@ -42,13 +43,59 @@ DDL = (
     "CREATE INDEX idx_send_dispatch ON gateway_messages(send_state, id)",
     f"CREATE INDEX idx_send_user ON gateway_messages(send_user, id) WHERE {SEND_OPEN}",
     f"CREATE INDEX idx_unfinished ON gateway_messages(id) WHERE {UNFINISHED}",
+    f"CREATE INDEX idx_retention_received ON gateway_messages(received_at, id) WHERE {RETENTION_V1}",
+    f"CREATE INDEX idx_retention_updated ON gateway_messages(updated_at, id) WHERE {RETENTION_V1} AND redacted = 0",
+)
+_MESSAGE_COLUMNS = """
+        msg_type TEXT NOT NULL DEFAULT 'text' CHECK (msg_type IN
+            ('text', 'image', 'voice', 'video', 'file', 'location', 'link', 'unknown')),
+        media_id TEXT, filename TEXT, completion_notice TEXT,
+"""
+DDL = (
+    DDL_V1[0],
+    DDL_V1[1].replace("        adp_state TEXT", _MESSAGE_COLUMNS + "        adp_state TEXT")
+        .replace("'REJECTED_USER_BUSY'", "'REJECTED_USER_BUSY', 'PREPARE_FAILED'"),
+    *DDL_V1[2:-2],
     f"CREATE INDEX idx_retention_received ON gateway_messages(received_at, id) WHERE {RETENTION}",
     f"CREATE INDEX idx_retention_updated ON gateway_messages(updated_at, id) WHERE {RETENTION} AND redacted = 0",
+    """CREATE TABLE gateway_media_assets (
+        message_key TEXT PRIMARY KEY, bucket TEXT NOT NULL, object_key TEXT NOT NULL,
+        url TEXT NOT NULL, extension TEXT NOT NULL, mime_type TEXT NOT NULL, filename TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0), sha256 TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('UPLOAD_INTENT', 'READY', 'REJECTED', 'CLEANUP_BLOCKED')),
+        uploaded_at INTEGER, expires_at INTEGER NOT NULL
+    ) STRICT""",
+    """CREATE INDEX idx_asset_expiry ON gateway_media_assets(expires_at)
+         WHERE state IN ('UPLOAD_INTENT','READY')""",
 )
 
 
+def _objects(ddl):
+    """提取每版必需的表和索引名称。"""
+    return {statement.partition(" ON ")[0].split()[-1] if " INDEX " in statement
+            else statement.split()[2] for statement in ddl}
+
+
+def _migrate_v1(connection):
+    """在同一事务内重建状态 CHECK，保留初始主键、自增高水位和旧状态。"""
+    columns = ", ".join('"' + row[1].replace('"', '""') + '"'
+                        for row in connection.execute("PRAGMA table_info(gateway_messages)"))
+    previous = connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'gateway_messages'").fetchone()
+    for index in DDL_V1[2:]:
+        connection.execute(f"DROP INDEX {index.partition(' ON ')[0].split()[-1]}")
+    connection.execute("ALTER TABLE gateway_messages RENAME TO gateway_messages_v1")
+    for statement in DDL[1:]:
+        connection.execute(statement)
+    connection.execute(f"INSERT INTO gateway_messages ({columns}) SELECT {columns} FROM gateway_messages_v1")
+    connection.execute("DROP TABLE gateway_messages_v1")
+    if previous is not None:
+        connection.execute("DELETE FROM sqlite_sequence WHERE name = 'gateway_messages'")
+        connection.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('gateway_messages', ?)", (previous[0],))
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
 def initialize_schema(connection, config):
-    """绑定企业、应用和环境。只初始化空库，发现其他结构或版本即失败。"""
+    """绑定所有者，初始化空库或事务化迁移已备份的 v1。"""
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     scope = (config.corp_id, config.agent_id, config.adp_application, config.gateway_environment)
     objects = {row[0] for row in connection.execute("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
@@ -58,12 +105,13 @@ def initialize_schema(connection, config):
         connection.execute("INSERT INTO gateway_owner VALUES (1, ?, ?, ?, ?)", scope)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         return
-    expected = {statement.partition(" ON ")[0].split()[-1] if " INDEX " in statement
-                else statement.split()[2] for statement in DDL}
-    if version != SCHEMA_VERSION or not expected <= objects:
+    schema = {1: DDL_V1, SCHEMA_VERSION: DDL}.get(version)
+    if schema is None or not _objects(schema) <= objects:
         raise storage_error("unsupported_schema")
     owner = connection.execute(
         "SELECT corp_id, agent_id, adp_application, environment FROM gateway_owner WHERE id = 1"
     ).fetchone()
     if owner is None or tuple(owner) != scope:
         raise storage_error("scope_mismatch")
+    if version == 1:
+        _migrate_v1(connection)

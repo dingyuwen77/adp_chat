@@ -66,6 +66,15 @@ class ChatConfig:
     mixed_message_delay_seconds: float = 2
     diagnostics_enabled: bool = False
     diagnostic_adp_user_id: str = ""
+    inbound_media_enabled: bool = False
+    inbound_media_max_mib: int = 20
+    inbound_media_tasks: int = 2
+    inbound_media_timeout_seconds: float = 90
+    cos_bot_biz_id: str = ""
+    cos_region: str = ""
+    cos_allow_public_read: bool = False
+    cos_retention_days: int = 30
+    adp_attachment_mode: str = "url_text"
 
     def __post_init__(self) -> None:
         """统一校验文件加载和 Python 直接构造的配置。"""
@@ -79,6 +88,16 @@ class ChatConfig:
                     raise ChatError("config", "invalid_type", f"配置字段 [{section}].{key} 类型错误。")
         if not self.app_key.strip() or not self.user_id.strip():
             raise ChatError("config", "missing_identity", "请填写 [adp] 的 app_key 和 user_id。")
+        if (not 1 <= self.inbound_media_max_mib <= 50 or not 1 <= self.inbound_media_tasks <= 8
+                or not 5 <= self.inbound_media_timeout_seconds <= 300 or not 1 <= self.cos_retention_days <= 365
+                or self.adp_attachment_mode not in {"url_text", "native_file", "custom_variables"}):
+            raise ChatError("config", "invalid_inbound_media_limits", "附件处理的资源限制或 ADP 映射模式无效。")
+        if self.inbound_media_enabled and (
+                not self.gateway_enabled or not self.wecom_app_secret.strip() or not self.cos_allow_public_read
+                or not re.fullmatch(r"[0-9]{5,30}", self.cos_bot_biz_id)
+                or not re.fullmatch(r"[a-z]+-[a-z0-9-]{2,26}", self.cos_region)):
+            raise ChatError("config", "invalid_inbound_media_config",
+                            "附件入站需要启用企微网关、配置应用 Secret 与 ADP BotBizId、地域，并授权公开读取。")
         if not 0 < self.chat_timeout_seconds <= TIMEOUT_MAX:
             raise ChatError("config", "invalid_timeout", "配置字段 chat_timeout_seconds 超出系统支持的超时范围。")
         if self.streaming_throttle < 0:
@@ -192,6 +211,11 @@ _SECTIONS = {
         "workflow_status": str, "enable_multi_intent": bool,
     },
     "session": {"session_file": str},
+    "inbound_media": {
+        "inbound_media_enabled": bool, "inbound_media_max_mib": int, "inbound_media_tasks": int,
+        "inbound_media_timeout_seconds": (int, float), "adp_attachment_mode": str,
+    },
+    "adp_cos": {"cos_bot_biz_id": str, "cos_region": str, "cos_allow_public_read": bool, "cos_retention_days": int},
     "diagnostics": {
         "diagnostics_enabled": bool, "diagnostic_adp_user_id": str,
     },

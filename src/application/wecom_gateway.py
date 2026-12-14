@@ -1,7 +1,10 @@
 """企业微信可靠接收，提交消息后通知后台首次转发。"""
 
 import asyncio
+import json
 import re
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 from core.config import ChatConfig
 from core.events import GatewayEvents
@@ -9,7 +12,50 @@ from core.logging import log_conversation
 from core.models import ChatError
 from storage.sqlite_store import MessageStore
 from wecom.crypto import WeComCrypto, invalid_callback, parse_xml, xml_field
-from wecom.models import InboundMessage, is_employee_id
+from wecom.models import MEDIA_KINDS, InboundMessage, is_employee_id, valid_media_id
+
+
+def _optional(inner, name, limit):
+    """有界接收协议字段，保留原值供确定性转交。"""
+    if inner.find(name) is None:
+        return None
+    value = xml_field(inner, name)
+    if len(value) > limit:
+        raise invalid_callback()
+    return value
+
+
+def _coordinates(inner):
+    """检查企业微信 Location_X 纬度与 Location_Y 经度。"""
+    values = {}
+    for field, limit in (("Location_X", 90), ("Location_Y", 180)):
+        value = _optional(inner, field, 32)
+        try:
+            coordinate = Decimal(value or "NaN")
+            if not coordinate.is_finite() or not -limit <= coordinate <= limit:
+                raise invalid_callback()
+        except InvalidOperation:
+            raise invalid_callback() from None
+        values[field] = value
+    return values
+
+
+def _structured_content(inner, kind):
+    """把原始位置或分享链接投影为普通消息文本，不访问员工分享的地址。"""
+    if kind == "location":
+        values = {**_coordinates(inner), "Label": _optional(inner, "Label", 2048),
+                  "Scale": _optional(inner, "Scale", 32)}
+    else:
+        address = _optional(inner, "Url", 4096)
+        try:
+            url = urlsplit(address or "")
+            if url.scheme not in {"https", "http"} or not url.hostname or url.username is not None:
+                raise invalid_callback()
+        except ValueError:
+            raise invalid_callback() from None
+        values = {"Title": _optional(inner, "Title", 512),
+                  "Description": _optional(inner, "Description", 2048), "Url": address}
+    return json.dumps({"type": kind, **values}, ensure_ascii=False, separators=(",", ":"))
 
 
 class WeComGateway:
@@ -25,7 +71,7 @@ class WeComGateway:
         self.worker = None
 
     def decode(self, body: bytes, timestamp: str, nonce: str, signature: str) -> InboundMessage | None:
-        """认证内外企业/应用与员工；非文字事件只忽略，不创建聊天任务。"""
+        """认证回调后按 MsgType 验证，只给可关联的用户消息创建记录。"""
         outer = parse_xml(body)
         if (xml_field(outer, "ToUserName") != self.config.corp_id
                 or xml_field(outer, "AgentID") != str(self.config.agent_id)):
@@ -38,15 +84,37 @@ class WeComGateway:
         user_id = xml_field(inner, "FromUserName")
         if not is_employee_id(user_id):
             raise invalid_callback()
-        if xml_field(inner, "MsgType") != "text":
+        kind = xml_field(inner, "MsgType")
+        if kind == "event":
+            self.events.emit("wecom.inbound.event", attributes={"action": "acknowledged"})
             return None
+        if kind not in MEDIA_KINDS | {"text", "location", "link"}:
+            kind = "unknown"
+            self.events.emit("wecom.inbound.unsupported", attributes={"action": "detected"})
+            if inner.find("MsgId") is None or inner.find("CreateTime") is None:
+                return None
+        media_id = filename = content = None
+        if kind in MEDIA_KINDS:
+            media_id = _optional(inner, "MediaId", 512)
+            if media_id is None and not self.config.inbound_media_enabled:
+                self.events.emit("wecom.inbound.unsupported", attributes={"action": "missing_media_id"})
+                return None
+            if not valid_media_id(media_id):
+                raise invalid_callback()
+            filename = _optional(inner, "FileName", 240) if kind == "file" else None
+        elif kind == "text":
+            content = xml_field(inner, "Content")
+        elif kind in {"location", "link"}:
+            content = _structured_content(inner, kind)
         msg_id = xml_field(inner, "MsgId")
         created = xml_field(inner, "CreateTime")
-        content = xml_field(inner, "Content")
-        if (not re.fullmatch(r"[0-9]{1,32}", msg_id)
-                or not re.fullmatch(r"[0-9]{1,20}", created) or not content.strip()):
+        if not re.fullmatch(r"[0-9]{1,32}", msg_id) or not re.fullmatch(r"[0-9]{1,20}", created):
             raise invalid_callback()
-        return InboundMessage(self.config.corp_id, self.config.agent_id, user_id, msg_id, content, int(created))
+        message = InboundMessage(self.config.corp_id, self.config.agent_id, user_id, msg_id, content, int(created),
+                                 kind, media_id, filename)
+        if not message.valid_content():
+            raise invalid_callback()
+        return message
 
     def _submit(self, message: InboundMessage):
         """调度器失效时关闭新接收，后续由已提交状态恢复。"""
@@ -92,7 +160,7 @@ class WeComGateway:
             self.events.emit("wecom.message.received", record, attributes={"source": source})
             self.events.emit("wecom.message.persisted", record,
                              attributes={"source": source, "admission_decision": record["admission_decision"]})
-            if self.config.log_question:
+            if self.config.log_question and record["msg_type"] == "text":
                 log_conversation(self.logger, "question", record["content"],
                                  conversation_id=record["conversation_id"], message_key=record["message_key"],
                                  employee_id=record["user_id"], admission_decision=record["admission_decision"])

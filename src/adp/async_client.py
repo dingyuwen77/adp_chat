@@ -94,8 +94,8 @@ class AsyncADPClient:
         if (not record.get("request_id") or record["conversation_id"] != identity.conversation_id):
             raise ChatError("chat", "invalid_request", "网关请求缺少可靠关联标识。")
         config = identity.chat_config(self.config)
-        payload = _payload(config, record["request_id"], identity.conversation_id,
-                           [{"Type": "text", "Text": record["content"]}])
+        contents = record.get("contents") or [{"Type": "text", "Text": record["content"]}]
+        payload = _payload(config, record["request_id"], identity.conversation_id, contents)
         return await self._request_payload(payload)
 
     async def probe(self, request_id: str, conversation_id: str, text: str) -> ADPOutcome:

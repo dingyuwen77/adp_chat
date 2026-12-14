@@ -8,7 +8,7 @@ from core.models import ChatError
 
 
 ACTIVE_ADP = {"RECEIVED", "ADP_SEND_ARMED"}
-FINAL_ADP = {"ADP_SUCCEEDED", "ADP_REJECTED", "ADP_UNKNOWN", "REJECTED_USER_BUSY"}
+FINAL_ADP = {"ADP_SUCCEEDED", "ADP_REJECTED", "ADP_UNKNOWN", "REJECTED_USER_BUSY", "PREPARE_FAILED"}
 FINAL_SEND = {"SEND_ACCEPTED", "SEND_SIMULATED", "SEND_FAILED", "SEND_UNKNOWN"}
 SEND_TRANSITIONS = {
     "NONE": {"PENDING"},
@@ -17,7 +17,7 @@ SEND_TRANSITIONS = {
 }
 UPDATE_FIELDS = {
     "adp_state", "request_id", "adp_result", "adp_error", "notification",
-    "notification_kind", "send_state", "send_result",
+    "notification_kind", "send_state", "send_result", "completion_notice",
 }
 BUSY_NOTICE = "上一条消息仍在处理中，请等待本次回答完成后重新发送。"
 
@@ -39,8 +39,8 @@ def transition(previous: dict, changes: dict, updated_at: str) -> dict:
               "updated_at": updated_at}
     before, after = previous["adp_state"], record["adp_state"]
     before_send, send = previous["send_state"], record["send_state"]
-    allowed = (before == after or (before == "RECEIVED" and after == "ADP_SEND_ARMED")
-               or (before == "ADP_SEND_ARMED" and after in FINAL_ADP - {"REJECTED_USER_BUSY"}))
+    allowed = (before == after or (before == "RECEIVED" and after in {"ADP_SEND_ARMED", "PREPARE_FAILED"})
+               or (before == "ADP_SEND_ARMED" and after in {"ADP_SUCCEEDED", "ADP_REJECTED", "ADP_UNKNOWN"}))
     if (not allowed or (before == after and before in FINAL_ADP and set(changes) - {"send_state", "send_result"})
             or (previous["request_id"] is not None and record["request_id"] != previous["request_id"])
             or (send != before_send and send not in SEND_TRANSITIONS.get(before_send, set()))):
@@ -58,7 +58,7 @@ def _validate(record: dict) -> None:
     result, error = record["adp_result"], record["adp_error"]
     request_id = record["request_id"]
     busy = state == "REJECTED_USER_BUSY"
-    if state == "RECEIVED" or busy:
+    if state in {"RECEIVED", "PREPARE_FAILED"} or busy:
         if request_id is not None:
             raise ValueError("request")
     elif not isinstance(request_id, str) or str(UUID(request_id)) != request_id:
@@ -76,7 +76,7 @@ def _validate(record: dict) -> None:
                 raise ValueError("notification")
             if state == "ADP_SUCCEEDED" and not isinstance(result, dict):
                 raise ValueError("result")
-            if state in {"ADP_REJECTED", "ADP_UNKNOWN"} and not isinstance(error, dict):
+            if state in {"ADP_REJECTED", "ADP_UNKNOWN", "PREPARE_FAILED"} and not isinstance(error, dict):
                 raise ValueError("error")
         if busy and (result is not None or error is not None):
             raise ValueError("busy result")
@@ -92,6 +92,10 @@ def _validate(record: dict) -> None:
     if error is not None and (not isinstance(error, dict) or not isinstance(error.get("code"), str)
                               or not isinstance(error.get("provider_code"), (str, type(None)))):
         raise ValueError("error")
+    completion = record["completion_notice"]
+    if completion is not None and (not isinstance(completion, str) or not completion.strip()
+                                   or state != "ADP_SUCCEEDED"):
+        raise ValueError("completion")
     _validate_send(record)
 
 

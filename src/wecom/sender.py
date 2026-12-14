@@ -1,7 +1,6 @@
 """统一通知适配器：正式企微协议与模拟证据分开，不调用ADP、不追踪已读。"""
 
 import asyncio
-import json
 import logging
 import ssl
 from asyncio import sleep
@@ -9,6 +8,8 @@ from dataclasses import dataclass
 from time import monotonic
 
 import httpx
+
+from .api_client import WeComAPI, WeComProtocolError
 
 from core.outbound import OutboundProgress, network_reason
 
@@ -20,7 +21,6 @@ from .images import ImageDownloader, ImageError
 from .reply_plan import ImageBlock, TextBlock, reply_plan, text_parts
 
 
-_BASE = "https://qyapi.weixin.qq.com"
 
 
 @dataclass(frozen=True)
@@ -65,16 +65,6 @@ class SimulatedSender:
         """没有网络资源，但保持统一生命周期。"""
 
 
-class _ProtocolError(Exception):
-    """仅传递安全原因，不包含URL、凭据或供应方原始正文。"""
-
-    def __init__(self, code, *, http_status=None):
-        """保留HTTP状态供逐图诊断使用，不附带响应正文。"""
-        self.code = code
-        self.http_status = http_status
-        super().__init__(code)
-
-
 @dataclass
 class _ImageAttempt:
     """每个发送任务独立持有当前图片进度，不能用实例字段串扰并发用户。"""
@@ -107,9 +97,7 @@ class WeComSender:
                                            trust_env=False, timeout=config.send_timeout_seconds)
         self.http = http_client
         self.images = ImageDownloader(config, http_client=None if self._owned else http_client)
-        self._token = None
-        self._expires = 0.0
-        self._token_lock = asyncio.Lock()
+        self.api = WeComAPI(config, http_client)
         self._filter = HTTPQueryFilter()
         logging.getLogger("httpx").addFilter(self._filter)
 
@@ -122,48 +110,6 @@ class WeComSender:
         finally:
             logging.getLogger("httpx").removeFilter(self._filter)
 
-    async def _json(self, method, path, *, params, payload=None, files=None):
-        """有界消费官方JSON响应；HTTP非200或畸形正文不当成功。"""
-        async with self.http.stream(method, _BASE + path, params=params, json=payload, files=files,
-                                    follow_redirects=False) as response:
-            if response.status_code != 200:
-                raise _ProtocolError("http_error", http_status=response.status_code)
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > 65536:
-                    raise _ProtocolError("response_resource_limit")
-                body.extend(chunk)
-            try:
-                data = json.loads(body)
-            except (ValueError, UnicodeError):
-                raise _ProtocolError("invalid_response") from None
-            # 官方素材成功响应可仅含 type/media_id/created_at，错误才保证 errcode。
-            if isinstance(data, dict) and path == "/cgi-bin/media/upload" and "errcode" not in data:
-                if data.get("type") == "image" and isinstance(data.get("media_id"), str) and data["media_id"]:
-                    data["errcode"] = 0
-            if not isinstance(data, dict) or type(data.get("errcode")) is not int:
-                raise _ProtocolError("invalid_response")
-            return data
-
-    async def _access_token(self, *, rejected_token=None):
-        """按应用缓存Token；并发发现旧Token失效时只由一个任务刷新。"""
-        async with self._token_lock:
-            if self._token and monotonic() < self._expires and (rejected_token is None or self._token != rejected_token):
-                return self._token
-            if rejected_token == self._token:
-                self._token, self._expires = None, 0.0
-            data = await self._json("GET", "/cgi-bin/gettoken",
-                                    params={"corpid": self.config.corp_id, "corpsecret": self.config.wecom_app_secret})
-            if data["errcode"] != 0:
-                return None, data["errcode"]
-            token, seconds = data.get("access_token"), data.get("expires_in")
-            if (not isinstance(token, str) or not token or len(token.encode("utf-8")) > 512
-                    or any(ord(c) < 32 for c in token) or type(seconds) is not int or not 0 < seconds <= 86400):
-                raise _ProtocolError("invalid_token_response")
-            self._token = token
-            self._expires = monotonic() + seconds - min(30, seconds / 10)
-            return token
-
     def _log_image_failure(self, record, attempt, error, *, fallback=False, uncertain=False):
         """在统一日志中关联单张失败；仅输出受控原因和数字，不写URL/异常正文。"""
         if attempt is None:
@@ -174,7 +120,7 @@ class WeComSender:
             reason = "image_timeout"
         elif isinstance(error, asyncio.CancelledError):
             reason = "image_cancelled"
-        elif isinstance(error, _ProtocolError):
+        elif isinstance(error, WeComProtocolError):
             reason = "image_protocol_error"
         elif isinstance(error, (httpx.HTTPError, OSError)):
             reason = "image_network_error"
@@ -197,17 +143,17 @@ class WeComSender:
             body, mime = await self.images.download(block.url)
             try:
                 attempt.stage = "token"
-                token = await self._access_token()
+                token = await self.api.access_token()
                 for correction in range(2):
                     if isinstance(token, tuple):
                         raise ImageError("image_token_rejected", provider_code=token[1])
                     attempt.stage = "upload"
-                    data = await self._json("POST", "/cgi-bin/media/upload",
+                    data = await self.api.json("POST", "/cgi-bin/media/upload",
                         params={"access_token": token, "type": "image"},
                         files={"media": ("image.png" if mime == "image/png" else "image.jpg", body, mime)})
                     if data["errcode"] in {40014, 42001} and correction == 0:
                         attempt.stage = "token"
-                        token = await self._access_token(rejected_token=token)
+                        token = await self.api.access_token(rejected_token=token)
                         continue
                     media_id = data.get("media_id")
                     if (data["errcode"] != 0 or not isinstance(media_id, str) or not media_id
@@ -255,7 +201,7 @@ class WeComSender:
                         async with asyncio.timeout(min(10, prepare_remaining)):
                             media_id = await self._prepare_image(block, attempt)
                         messages = [("image", {"media_id": media_id})]
-                    except (TimeoutError, httpx.HTTPError, OSError, _ProtocolError, ValueError) as exc:
+                    except (TimeoutError, httpx.HTTPError, OSError, WeComProtocolError, ValueError) as exc:
                         self._log_image_failure(record, attempt, exc, fallback=True)
                         attempt = None
                         degraded = True
@@ -271,7 +217,7 @@ class WeComSender:
                         if attempt is not None:
                             attempt.stage = "send_token"
                         progress.stage = "wecom_token"
-                        token = await self._access_token()
+                        token = await self.api.access_token()
                         if isinstance(token, tuple):
                             progress.last_ok = "wecom_token_http_response"
                             self._log_image_failure(record, attempt, ImageError("image_token_rejected", provider_code=token[1]))
@@ -282,7 +228,7 @@ class WeComSender:
                             if attempt is not None:
                                 attempt.stage = "send"
                             progress.stage = "wecom_send"
-                            data = await self._json("POST", "/cgi-bin/message/send", params={"access_token": token},
+                            data = await self.api.json("POST", "/cgi-bin/message/send", params={"access_token": token},
                                 payload={"touser": record["user_id"], "msgtype": msgtype, "agentid": self.config.agent_id,
                                          msgtype: content, "safe": 0, "enable_id_trans": 0, "enable_duplicate_check": 0})
                             progress.last_ok = "wecom_send_http_response"
@@ -293,7 +239,7 @@ class WeComSender:
                                 if attempt is not None:
                                     attempt.stage = "send_token"
                                 progress.stage = "wecom_token"
-                                token = await self._access_token(rejected_token=token)
+                                token = await self.api.access_token(rejected_token=token)
                                 if isinstance(token, tuple):
                                     progress.last_ok = "wecom_token_http_response"
                                     self._log_image_failure(record, attempt, ImageError("image_token_rejected", provider_code=token[1]))
@@ -305,10 +251,10 @@ class WeComSender:
                                 return SendOutcome("SEND_FAILED", self.source, False, accepted, total, "wecom_error", code)
                             for field in ("invaliduser", "unlicenseduser"):
                                 if field in data and not isinstance(data[field], str):
-                                    raise _ProtocolError("invalid_response")
+                                    raise WeComProtocolError("invalid_response")
                                 values = data.get(field, "").split("|")
                                 if any(value and not is_employee_id(value) for value in values):
-                                    raise _ProtocolError("invalid_response")
+                                    raise WeComProtocolError("invalid_response")
                                 if record["user_id"].casefold() in {value.casefold() for value in values}:
                                     self._log_image_failure(record, attempt, ImageError("image_target_rejected", provider_code=0))
                                     return SendOutcome("SEND_FAILED", self.source, False, accepted, total, "invalid_user", 0)
@@ -328,9 +274,9 @@ class WeComSender:
         except asyncio.CancelledError as exc:
             self._log_image_failure(record, attempt, exc, uncertain=uncertain)
             raise
-        except (TimeoutError, httpx.HTTPError, OSError, _ProtocolError, ValueError) as exc:
+        except (TimeoutError, httpx.HTTPError, OSError, WeComProtocolError, ValueError) as exc:
             self._log_image_failure(record, attempt, exc, uncertain=uncertain)
-            if isinstance(exc, _ProtocolError):
+            if isinstance(exc, WeComProtocolError):
                 progress.reason, progress.http_status = exc.code, exc.http_status
             elif isinstance(exc, httpx.ConnectTimeout):
                 progress.reason = "connect_timeout"
