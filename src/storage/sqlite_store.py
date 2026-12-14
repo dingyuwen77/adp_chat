@@ -13,8 +13,9 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
-from time import perf_counter
+from time import perf_counter, time
 from typing import NamedTuple
+from uuid import uuid4
 
 from core.identity import employee_identity
 from core.models import ChatError
@@ -134,6 +135,10 @@ class MessageStore:
             raise storage_error("wal_unavailable")
         self._writer.execute("PRAGMA synchronous = FULL")
         self._writer.execute("PRAGMA foreign_keys = ON")
+        if self._writer.execute("PRAGMA user_version").fetchone()[0] == 1:
+            # 独占进程锁覆盖备份及模式切换，备份失败时不修改旧表。
+            from .maintenance import backup_database
+            backup_database(self.path, self.path.with_name(f"{self.path.name}.v1-{uuid4().hex}.bak"))
         with self._transaction():
             initialize_schema(self._writer, self.config)
 
@@ -319,7 +324,7 @@ class MessageStore:
         if found is not None:
             return found, False
         if (message.corp_id != self.config.corp_id or message.agent_id != self.config.agent_id
-                or not is_employee_id(message.user_id) or not message.content.strip()
+                or not is_employee_id(message.user_id) or not message.valid_content()
                 or not re.fullmatch(r"[0-9]{1,32}", message.msg_id) or message.create_time < 0):
             raise storage_error("invalid_message")
         identity = employee_identity(self.config, message.user_id)
@@ -337,6 +342,8 @@ class MessageStore:
             "user_id": message.user_id, "send_user": message.user_id.casefold(),
             "conversation_id": identity.conversation_id, "msg_id": message.msg_id,
             "create_time": str(message.create_time), "content": message.content,
+            "msg_type": message.msg_type, "media_id": None if busy else message.media_id,
+            "filename": None if busy else message.filename,
             "environment": self.config.gateway_environment, "received_at": now, "updated_at": now,
             "adp_state": "REJECTED_USER_BUSY" if busy else "RECEIVED",
             "admission_decision": "USER_BUSY" if busy else "ACCEPTED",
@@ -362,6 +369,67 @@ class MessageStore:
     async def get_async(self, key: str) -> dict | None:
         """取消和恢复路径读取已提交版本，不阻塞网关事件循环。"""
         return await asyncio.wrap_future(self._submit_read(self._get, key))
+
+    @staticmethod
+    def _asset(connection, key):
+        """独立读取上传意图，消息脱敏和清理不影响对象归属。"""
+        row = connection.execute("SELECT * FROM gateway_media_assets WHERE message_key = ?", (key,)).fetchone()
+        return dict(row) if row is not None else None
+
+    async def asset(self, key):
+        """恢复时先检查持久化意图，避免对同一消息再分配对象。"""
+        return await asyncio.wrap_future(self._submit_read(self._asset, key))
+
+    def _insert_asset(self, key, version, asset):
+        """保证只有当前持有执行权的收件记录可以登记待上传对象。"""
+        with self._transaction():
+            owner = self._get(self._writer, key)
+            if (owner is None or owner["adp_state"] != "RECEIVED" or owner["record_version"] != version
+                    or owner["media_id"] is None or self._asset(self._writer, key) is not None):
+                raise storage_error("version_conflict")
+            self._writer.execute(
+                """INSERT INTO gateway_media_assets
+                   (message_key, bucket, object_key, url, extension, mime_type, filename,
+                    size_bytes, sha256, state, expires_at)
+                   VALUES (:key, :bucket, :object_key, :url, :extension, :mime_type, :filename,
+                    :size_bytes, :sha256, 'UPLOAD_INTENT', :expires_at)""",
+                {"key": key, **asset},
+            )
+
+    async def insert_asset(self, record, asset):
+        """在拿到云端分配路径之后、PUT 之前持久保存对象和内容摘要。"""
+        await asyncio.wrap_future(self._submit_write(
+            self._insert_asset, record["message_key"], record["record_version"], asset))
+
+    def _complete_asset(self, key, state):
+        """只能确认或否定此前已登记的上传，成功时从实际观测重算保留目标。"""
+        now = int(time())
+        with self._transaction():
+            cursor = self._writer.execute(
+                """UPDATE gateway_media_assets SET state = ?, uploaded_at = ?, expires_at = ?
+                   WHERE message_key = ? AND state = 'UPLOAD_INTENT'""",
+                (state, now if state == "READY" else None, now + self.config.cos_retention_days * 86400, key),
+            )
+            if cursor.rowcount != 1:
+                raise storage_error("version_conflict")
+
+    async def complete_asset(self, key, *, ready):
+        """区分已验证公开对象与明确写入失败，未知对象保留原上传意图。"""
+        await asyncio.wrap_future(self._submit_write(self._complete_asset, key, "READY" if ready else "REJECTED"))
+
+    def _expire_assets(self):
+        """仅登记清理阻塞，平台尚无已验证的删除授权。"""
+        with self._transaction():
+            return self._writer.execute(
+                """UPDATE gateway_media_assets SET state = 'CLEANUP_BLOCKED'
+                   WHERE message_key IN (SELECT message_key FROM gateway_media_assets
+                       WHERE state IN ('UPLOAD_INTENT','READY') AND expires_at <= ?
+                       ORDER BY expires_at LIMIT ?)""", (int(time()), _MAINTENANCE_BATCH),
+            ).rowcount
+
+    async def expire_assets(self):
+        """由既有后台维护时钟登记到期对象，保留后续人工清理线索。"""
+        return await asyncio.wrap_future(self._submit_write(self._expire_assets))
 
     def _update(self, key, expected_version, changes):
         """提交条件包含原版本与双状态，缓存中的旧任务不能重复取得网络执行权。"""
@@ -488,6 +556,7 @@ class MessageStore:
             redacted = self._writer.execute(
                 f"""UPDATE gateway_messages
                     SET redacted = 1, content = NULL, notification = NULL, adp_result_json = NULL,
+                        media_id = NULL, filename = NULL, completion_notice = NULL,
                         record_version = record_version + 1
                     WHERE id IN (
                         SELECT id FROM gateway_messages WHERE {RETENTION} AND redacted = 0

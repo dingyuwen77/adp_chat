@@ -422,7 +422,8 @@ class CallbackTests(unittest.TestCase):
             has_message_history(destination, required=True)
         self.assertEqual(missing.exception.code, "missing_database")
         self.assertEqual(backup_database(self.config.gateway_database_path, destination)["integrity"], "ok")
-        self.assertEqual(check_database(destination)["schema_version"], 1)
+        from storage.schema import SCHEMA_VERSION
+        self.assertEqual(check_database(destination)["schema_version"], SCHEMA_VERSION)
         self.assertTrue(has_message_history(destination, required=True))
         with self.assertRaises(ChatError):
             backup_database(self.config.gateway_database_path, destination)

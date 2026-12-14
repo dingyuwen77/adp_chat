@@ -10,9 +10,11 @@ from fastapi.responses import JSONResponse
 
 from application.chat_service import ChatService
 from application.diagnostics import Diagnostics
+from application.media_prepare import MediaPreparation
 from application.wecom_gateway import WeComGateway
 from application.wecom_worker import GatewayWorker
 from adp.async_client import AsyncADPClient
+from adp.media_uploader import cam_credentials
 from wecom.sender import create_sender
 from core.config import ADP_CHAT_URL, DEFAULT_CALLBACK_PATH, load_config
 from core.logging import CallbackAccessFilter, diagnostic_logger
@@ -41,6 +43,7 @@ def _configure_callback_routes(app: FastAPI, path: str) -> None:
 async def lifespan(app: FastAPI):
     """在接收 HTTP 请求前加载配置并持久化会话 ID。"""
     config = load_config()
+    media_credentials = cam_credentials() if config.inbound_media_enabled else None
     _configure_callback_routes(app, config.callback_path)
     service = ChatService(config)
     service.initialize()
@@ -64,7 +67,11 @@ async def lifespan(app: FastAPI):
                 sender = create_sender(config, logger=logger)
                 if sender is not None:
                     outgoing.push_async_callback(sender.aclose)
-                worker = GatewayWorker(gateway, adp, sender=sender)
+                media = None
+                if config.inbound_media_enabled:
+                    media = MediaPreparation(gateway, sender, credentials=media_credentials)
+                    outgoing.push_async_callback(media.aclose)
+                worker = GatewayWorker(gateway, adp, sender=sender, media=media)
                 outgoing.push_async_callback(worker.stop)
                 await worker.start()
                 gateway.events.emit("service.started")

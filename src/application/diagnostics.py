@@ -70,6 +70,8 @@ class Diagnostics:
 
     def receive(self, message: InboundMessage) -> bool:
         """消费保留格式的探测码，仅当前指定成员的正确回发可以完成检查。"""
+        if message.msg_type != "text":
+            return False
         content = message.content.strip()
         if not _TEST_CODE.fullmatch(content):
             return False

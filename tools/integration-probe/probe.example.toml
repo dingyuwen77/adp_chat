@@ -1,0 +1,25 @@
+# 复制到 runtime/integration-probe/probe.toml。实际凭据只在 PROBE_* 环境变量中提供。
+[integration_probe]
+version = 1
+
+[wecom]
+# 独立企业微信测试自建应用的 AgentID。
+agent_id = 0
+
+[cos]
+# 同一个 ADP 测试应用的 BotBizId 与腾讯云 API 地域。
+bot_biz_id = ""
+region = "ap-guangzhou"
+
+[adp]
+# 选项 multi-agent / standard / workflow。standard 会先为支持的文件申请实时解析。
+mode = "multi-agent"
+timeout_seconds = 120
+collection_prompt = "启动集成探针文件收集"
+collection_node_name = "Probe 文件收集"
+
+[mail]
+# 仅用于独立 SMTP 验证，实际测试收件人由环境变量指定。
+host = ""
+port = 465
+signed_links = false

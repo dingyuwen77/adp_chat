@@ -373,4 +373,6 @@ def reply_plan(record: dict) -> list[TextBlock | ImageBlock]:
         merged.append(TextBlock("".join(pending)))
     # 图片之间只用于排版的换行不能独立发成气泡；有正文的块不strip，保留格式。
     planned = merged or [TextBlock(record["notification"])]
+    if completion := record.get("completion_notice"):
+        planned.append(TextBlock(completion))
     return [block for block in planned if not isinstance(block, TextBlock) or block.text.strip()]
