@@ -179,6 +179,11 @@ class InboundTests(unittest.TestCase):
             return db.execute("SELECT adp_state, pic_url, pic_url_invalid FROM gateway_messages WHERE msg_id = ?",
                               (msg_id,)).fetchone()
 
+    def assert_pic_url_cleared(self, state, msg_id="42"):
+        """只在失败输出状态和存在性，不回显 SQLite 中的敏感值。"""
+        actual, url, invalid = self.saved_pic_url(msg_id)
+        self.assertEqual((actual, url is None, invalid), (state, True, 0))
+
     def test_location_and_link_reach_adp_once(self):
         """位置和链接走正式回调，转交关键值且不主动请求分享地址。"""
         client = self.start()
@@ -206,18 +211,19 @@ class InboundTests(unittest.TestCase):
         with patch.object(GatewayWorker, "_schedule_adp", return_value=None):
             client = self.start()
             response = self.post(client, "image", fields)
-            self.assertEqual((response.status_code, response.content), (200, b""))
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.content == b"", "callback must return an empty ACK")
             state, saved, invalid = self.saved_pic_url()
             self.assertTrue(saved == PIC_URL, "ACK must follow persistence of the original signed URL")
             self.assertEqual((state, invalid), ("RECEIVED", 0))
             self.assertEqual(check_database(self.config.gateway_database_path)["schema_version"], 3)
             self.assertTrue(PIC_URL not in json.dumps(read_messages(self.config)), "inspection exposed a pending URL")
             self.assertEqual(self.post(client, "image", fields, "43").status_code, 200)
-            self.assertEqual(self.saved_pic_url("43"), ("REJECTED_USER_BUSY", None, 0))
+            self.assert_pic_url_cleared("REJECTED_USER_BUSY", "43")
 
         def check_armed():
             """验证网络开始时脱敏和 ADP 出站状态均已持久提交。"""
-            self.assertEqual(self.saved_pic_url(), ("ADP_SEND_ARMED", None, 0))
+            self.assert_pic_url_cleared("ADP_SEND_ARMED")
 
         self.adp_check = check_armed
         self.app.state.wecom_gateway.worker.wake()
@@ -225,14 +231,15 @@ class InboundTests(unittest.TestCase):
         self.assertEqual(row["adp_state"], "ADP_SUCCEEDED")
         self.assertEqual(row["send_state"], "SEND_SIMULATED")
         self.assertEqual((row["send_result"]["accepted_parts"], row["send_result"]["total_parts"]), (2, 2))
-        self.assertEqual(self.saved_pic_url(), ("ADP_SUCCEEDED", None, 0))
+        self.assert_pic_url_cleared("ADP_SUCCEEDED")
         contents = self.requests[0]["Contents"]
         self.assertEqual([part["Type"] for part in contents], ["image", "custom_variables"])
         self.assertTrue(contents[0]["Image"]["Url"] == PIC_URL, "Image URL must preserve the input bytes")
         variables = dict(contents[1]["CustomVariables"])
         self.assertTrue(variables.pop("media_url") == PIC_URL, "workflow URL must preserve the input bytes")
-        self.assertEqual(variables, {"media_kind": "image", "wecom_message_id": "42"})
-        self.assertEqual(reply_plan(row), [TextBlock("收到"), TextBlock(row["completion_notice"])])
+        self.assertTrue(variables == {"media_kind": "image", "wecom_message_id": "42"}, "unexpected workflow metadata")
+        self.assertTrue(reply_plan(row) == [TextBlock("收到"), TextBlock(row["completion_notice"])],
+                        "unexpected image reply sequence")
         self.assertEqual(self.post(client, "image", fields).status_code, 200)
         self.assertEqual(len(self.requests), 1)
         cam.assert_not_called()
@@ -266,9 +273,10 @@ class InboundTests(unittest.TestCase):
         row = client.portal.call(self.terminal)
         asset = client.portal.call(self.app.state.wecom_gateway.store.asset, row["message_key"])
         self.assertEqual(row["adp_state"], "ADP_SUCCEEDED")
-        self.assertEqual(self.requests[0]["Contents"], [{"Type": "image", "Image": {"Url": asset["url"]}}])
+        self.assertTrue(self.requests[0]["Contents"] == [{"Type": "image", "Image": {"Url": asset["url"]}}],
+                        "fallback must only use the verified COS address")
         self.assertEqual([step for step, _ in self.media_steps], ["token", "download", "credential", "put", "public"])
-        self.assertEqual(self.saved_pic_url(), ("ADP_SUCCEEDED", None, 0))
+        self.assert_pic_url_cleared("ADP_SUCCEEDED")
 
     def test_missing_and_rejected_pic_url_never_reach_adp(self):
         """区分缺失和非法值，不能由协议、端口或主机变体触发访问。"""
@@ -294,9 +302,9 @@ class InboundTests(unittest.TestCase):
                 code = "image_pic_url_missing" if url is None else "image_pic_url_invalid"
                 self.assertEqual((row["adp_state"], row["adp_error"]["code"], row["request_id"]),
                                  ("PREPARE_FAILED", code, None))
-                self.assertEqual(self.saved_pic_url(msg_id), ("PREPARE_FAILED", None, 0))
+                self.assert_pic_url_cleared("PREPARE_FAILED", msg_id)
                 self.assertEqual(self.post(client, "image", fields, msg_id).status_code, 200)
-        self.assertFalse(self.requests)
+        self.assertEqual(len(self.requests), 0)
         self.assertEqual(self.media_steps, [])
 
     def test_non_image_never_carries_pic_url(self):
@@ -305,8 +313,9 @@ class InboundTests(unittest.TestCase):
         client = self.start()
         self.assertEqual(self.post(client, "text", f"<Content>文字</Content><PicUrl>{escape(PIC_URL)}</PicUrl>").status_code, 200)
         self.assertEqual(client.portal.call(self.terminal)["adp_state"], "ADP_SUCCEEDED")
-        self.assertEqual(self.requests[0]["Contents"], [{"Type": "text", "Text": "文字"}])
-        self.assertEqual(self.saved_pic_url(), ("ADP_SUCCEEDED", None, 0))
+        self.assertTrue(self.requests[0]["Contents"] == [{"Type": "text", "Text": "文字"}],
+                        "text callback must only forward its text content")
+        self.assert_pic_url_cleared("ADP_SUCCEEDED")
 
     def test_pending_pic_url_recovers_after_restart(self):
         """重启后的正式 Worker 从旧进程已提交行首次发出图片。"""
@@ -318,7 +327,7 @@ class InboundTests(unittest.TestCase):
             row = read_messages(self.config)[1]
             self.app.state.wecom_gateway.store.update(row["message_key"], expected_version=row["record_version"],
                 adp_state="ADP_SEND_ARMED", request_id="d81f0a1b-8154-4527-9878-4625fe850838")
-            self.assertEqual(self.saved_pic_url("43"), ("ADP_SEND_ARMED", None, 0))
+            self.assert_pic_url_cleared("ADP_SEND_ARMED", "43")
         self.app = create_app()
         client = self.start()
         self.assertEqual(client.portal.call(self.terminal)["adp_state"], "ADP_SUCCEEDED")
@@ -340,7 +349,7 @@ class InboundTests(unittest.TestCase):
             self.assertTrue(PIC_URL not in client.get("/healthz").text, "health check exposed a URL")
             self.assertTrue(PIC_URL not in json.dumps(read_messages(self.config)), "inspection exposed an echoed URL")
         logged = path.read_text(encoding="utf-8")
-        self.assertIn("reply.persisted", logged)
+        self.assertTrue("reply.persisted" in logged, "reply persistence event was not logged")
         for output in (logged, json.dumps(row), str(reply_plan(row))):
             self.assertTrue(PIC_URL not in output and "synthetic%2Bproof" not in output, "echoed credentials leaked")
 
@@ -357,7 +366,7 @@ class InboundTests(unittest.TestCase):
         self.adp_reply_text = "图片属性 format=png。"
         self.assertEqual(self.post(client, "image", fields, "43").status_code, 200)
         row = client.portal.call(self.terminal, "43")
-        self.assertEqual(row["adp_result"]["text"], self.adp_reply_text)
+        self.assertTrue(row["adp_result"]["text"] == self.adp_reply_text, "ordinary query option altered the reply")
 
     def test_normalized_adp_image_echo_never_becomes_a_reply_image(self):
         """默认端口去掉、主机改为小写的同一资源也不得触发本机图片下载。"""
@@ -390,11 +399,11 @@ class InboundTests(unittest.TestCase):
             self.assertEqual(self.post(client, "image", fields, msg_id).status_code, 200)
             row = client.portal.call(self.terminal, msg_id)
             self.assertEqual(row["adp_state"], state)
-            self.assertEqual(self.saved_pic_url(msg_id), (state, None, 0))
+            self.assert_pic_url_cleared(state, msg_id)
             self.assertTrue(PIC_URL not in json.dumps(row), "ADP failure exposed a URL")
             self.assertEqual(self.post(client, "image", fields, msg_id).status_code, 200)
             results.append(row["notification"])
-        self.assertNotEqual(*results)
+        self.assertTrue(results[0] != results[1], "rejected and unknown require distinct notices")
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.media_steps, [])
 
@@ -458,8 +467,9 @@ class InboundTests(unittest.TestCase):
             contents = self.requests[-1]["Contents"]
             self.assertEqual([part["Type"] for part in contents], ["text", "custom_variables"])
             variables = contents[1]["CustomVariables"]
-            self.assertEqual((variables["media_kind"], variables["media_url"]), (adp_kind, asset["url"]))
-            self.assertEqual(self.saved_pic_url(msg_id), ("ADP_SUCCEEDED", None, 0))
+            self.assertTrue((variables["media_kind"], variables["media_url"]) == (adp_kind, asset["url"]),
+                            "the legacy attachment must use its verified COS address")
+            self.assert_pic_url_cleared("ADP_SUCCEEDED", msg_id)
         self.assertEqual([item[1] for item in self.media_steps if item[0] == "download"], ["fixture-voice", "fixture-video"])
 
     def test_disabled_media_and_event(self):

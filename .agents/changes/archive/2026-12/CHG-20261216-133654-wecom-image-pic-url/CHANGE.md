@@ -3,7 +3,7 @@ schema: coding-change/v1
 id: "CHG-20261216-133654-wecom-image-pic-url"
 title: "企业微信图片 PicUrl 默认直通 ADP"
 level: L3
-status: ready_for_review
+status: done
 owner: "YNND"
 branch: "feat/wecom-pic-url"
 created: 2026-12-16
@@ -42,8 +42,8 @@ PR #45 在 f7dc196e39a746ec15a7699b0f28e422c321d77d 交付旧媒体路径。图�
 
 | 事实 | 来源 |
 | --- | --- |
-| 老网关在 SQLite 提交后 ACK，武装落盘后出站 | [src/storage/sqlite_store.py](../../../../src/storage/sqlite_store.py)、[src/application/wecom_worker.py](../../../../src/application/wecom_worker.py) |
-| 旧库版本为 v2，已有 v1 迁移 | [src/storage/schema.py](../../../../src/storage/schema.py) 与基线 f7dc196 |
+| 老网关在 SQLite 提交后 ACK，武装落盘后出站 | [src/storage/sqlite_store.py](../../../../../src/storage/sqlite_store.py)、[src/application/wecom_worker.py](../../../../../src/application/wecom_worker.py) |
+| 旧库版本为 v2，已有 v1 迁移 | [src/storage/schema.py](../../../../../src/storage/schema.py) 与基线 f7dc196 |
 | ADP V2 支持原生 Image 和应用自定义参数 | [腾讯 ADP HTTP SSE](https://cloud.tencent.com/document/product/1759/129202) |
 | PR #45 及合并 CI 成功 | [GitHub PR #45](https://github.com/dingyuwen77/adp_chat/pull/45)、[合并 CI](https://github.com/dingyuwen77/adp_chat/actions/runs/49233733445) |
 
@@ -109,3 +109,7 @@ PicUrl 真实格式、寿命、平台匿名可达性及代码节点外网仍待�
 - 短签名回显用例先复现单项失败，修复后通过。无来源图片依新需求保存准备失败，旧有无素材语音、视频、文件与事件的 ACK/零记录断言保留。
 - 独立审查发现回显与通知断言缺口，修复后复审无剩余阻断。独立 SQLite 事务回滚和五项安全断言通过。
 - 当前候选以 f7dc196e39a746ec15a7699b0f28e422c321d77d 为基线，交付分支 feat/wecom-pic-url。GitHub CI 与主分支回读在合并流程获取。
+
+- [实现 PR #46](https://github.com/dingyuwen77/adp_chat/pull/46) 已合入 8ebc1c761ed152ccf85fcc101064a7d7030d1f9f。[PR CI](https://github.com/dingyuwen77/adp_chat/actions/runs/49730071303) 与该主分支提交的 [Windows CI](https://github.com/dingyuwen77/adp_chat/actions/runs/49730306112) 均通过。
+- 归档时复核测试失败输出。保持原比较条件，SQLite URL 清理、ADP 请求和日志断言失败时只显示固定提示或安全状态。归档候选的 24 项本地入站用例通过。
+- 正式需求由入站文档维护，无独立 Issue 待关闭。服务器操作及真实外部验收按计划由用户执行。
