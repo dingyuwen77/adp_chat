@@ -3,7 +3,9 @@
 from .messages import storage_error
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+LEGACY_SCHEMA_VERSIONS = frozenset({1, 2})
+SUPPORTED_SCHEMA_VERSIONS = LEGACY_SCHEMA_VERSIONS | {SCHEMA_VERSION}
 ACTIVE = "adp_state IN ('RECEIVED', 'ADP_SEND_ARMED')"
 SEND_OPEN = "send_state IN ('PENDING', 'SEND_ARMED')"
 UNFINISHED = f"({ACTIVE} OR {SEND_OPEN})"
@@ -51,7 +53,7 @@ _MESSAGE_COLUMNS = """
             ('text', 'image', 'voice', 'video', 'file', 'location', 'link', 'unknown')),
         media_id TEXT, filename TEXT, completion_notice TEXT,
 """
-DDL = (
+DDL_V2 = (
     DDL_V1[0],
     DDL_V1[1].replace("        adp_state TEXT", _MESSAGE_COLUMNS + "        adp_state TEXT")
         .replace("'REJECTED_USER_BUSY'", "'REJECTED_USER_BUSY', 'PREPARE_FAILED'"),
@@ -68,6 +70,13 @@ DDL = (
     """CREATE INDEX idx_asset_expiry ON gateway_media_assets(expires_at)
          WHERE state IN ('UPLOAD_INTENT','READY')""",
 )
+_PIC_URL_COLUMNS = (
+    "pic_url TEXT CHECK (pic_url IS NULL OR (msg_type = 'image' AND adp_state = 'RECEIVED'))",
+    """pic_url_invalid INTEGER NOT NULL DEFAULT 0 CHECK (pic_url_invalid IN (0, 1) AND (
+        pic_url_invalid = 0 OR (pic_url IS NULL AND msg_type = 'image' AND adp_state = 'RECEIVED')))""",
+)
+DDL = (DDL_V2[0], DDL_V2[1].removesuffix("\n    ) STRICT") + ",\n        "
+       + ",\n        ".join(_PIC_URL_COLUMNS) + "\n    ) STRICT", *DDL_V2[2:])
 
 
 def _objects(ddl):
@@ -91,11 +100,10 @@ def _migrate_v1(connection):
     if previous is not None:
         connection.execute("DELETE FROM sqlite_sequence WHERE name = 'gateway_messages'")
         connection.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('gateway_messages', ?)", (previous[0],))
-    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def initialize_schema(connection, config):
-    """绑定所有者，初始化空库或事务化迁移已备份的 v1。"""
+    """绑定所有者，初始化空库或事务化迁移已备份的旧版本。"""
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     scope = (config.corp_id, config.agent_id, config.adp_application, config.gateway_environment)
     objects = {row[0] for row in connection.execute("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
@@ -105,7 +113,7 @@ def initialize_schema(connection, config):
         connection.execute("INSERT INTO gateway_owner VALUES (1, ?, ?, ?, ?)", scope)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         return
-    schema = {1: DDL_V1, SCHEMA_VERSION: DDL}.get(version)
+    schema = {1: DDL_V1, 2: DDL_V2, SCHEMA_VERSION: DDL}.get(version)
     if schema is None or not _objects(schema) <= objects:
         raise storage_error("unsupported_schema")
     owner = connection.execute(
@@ -115,3 +123,12 @@ def initialize_schema(connection, config):
         raise storage_error("scope_mismatch")
     if version == 1:
         _migrate_v1(connection)
+    elif version == 2:
+        for column in _PIC_URL_COLUMNS:
+            connection.execute(f"ALTER TABLE gateway_messages ADD COLUMN {column}")
+    else:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(gateway_messages)")}
+        if not {"pic_url", "pic_url_invalid"} <= columns:
+            raise storage_error("unsupported_schema")
+        return
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

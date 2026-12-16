@@ -3,7 +3,7 @@ schema: coding-change/v1
 id: "CHG-20261214-104206-wecom-media-inbound"
 title: "企业微信多类型入站与 ADP 媒体转发"
 level: L3
-status: ready_for_review
+status: done
 owner: "dingyuwen77"
 branch: "feat/wecom-inbound-media"
 created: 2026-12-14
@@ -41,7 +41,7 @@ data_changes:
 
 | 证据 | 事实 | 来源 |
 | --- | --- | --- |
-| E1 | Windows 全量 278 项，独立定向 Review 133 项，Linux 快照 44 项。服务器根目录源码和测试与本地逐组文件指纹一致。 | [验收记录](../../../../docs/wecom-integration/03_多类型入站与媒体转发.md) |
+| E1 | Windows 全量 278 项，独立定向 Review 133 项，Linux 快照 44 项。服务器根目录源码和测试与本地逐组文件指纹一致。 | [验收记录](../../../../../docs/wecom-integration/03_多类型入站与媒体转发.md) |
 
 # 目标、成功标准与非目标
 
@@ -104,3 +104,5 @@ SQLite v2 在迁移前备份，v1 回退要核对迁移后写入。公开对象�
 # 完成证据与状态
 
 Windows 全量 278 项，独立定向 Review 133 项，Linux 快照 44 项。服务器根目录源码和测试与本地逐组文件指纹一致。 真实 COS、公开权限和 30 天实际删除为 BLOCKED，视频与文档回调已尝试并记录为 NOT_OBSERVED。用户要求把当前版本合入主分支供下个会话接续。 GitHub PR 和主分支 CI 提供版本交付证据，生产发布不在本次范围。
+
+合入 PR #45，主分支提交 f7dc196e39a746ec15a7699b0f28e422c321d77d。PR CI 49233432114 及该合并提交的主分支 CI 49233733445 均通过。现场待验事项留在正式验收文档。

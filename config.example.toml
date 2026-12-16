@@ -93,7 +93,8 @@ image_prepare_budget_mib = 256
 image_prepare_timeout_seconds = 30
 
 [inbound_media]
-# 启用后会向 ADP 内置 COS 上传附件。生产启用需确认附件可公开分享。
+# 控制旧 MediaId 下载及 ADP COS 上传，启用前确认附件可公开分享。
+# 图片 PicUrl 直通默认可用，只有缺少可用 PicUrl 的图片才可能进入旧路径。
 inbound_media_enabled = false
 inbound_media_max_mib = 20
 inbound_media_tasks = 2

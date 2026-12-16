@@ -10,6 +10,62 @@
 
 文件收集节点的官方资料支持四类资源，数量上限为 20，并说明最多询问三次。实际 V2 回包中的 `FileCollection` 是提示元数据，`FileList` 是节点数据。因此，HTTP 200、`request_ack`、`response.completed`、收集提示、节点输入、实际附件识别分别检查。 [HTTP SSE](https://cloud.tencent.com/document/product/1759/129202) [文件收集节点](https://cloud.tencent.com/document/product/1759/123744) [大模型节点](https://cloud.tencent.com/document/product/1759/112963)
 
+## 图片 PicUrl 直通工作流
+
+在目标应用的「变量与记忆」创建字符串 API 参数 `API.media_url`、`API.media_kind` 和 `API.wecom_message_id`，配置工作流后发布应用。代码节点的输入 `input` 引用 `API.media_url`，另将 `media_kind` 和 `message_id` 分别引用 `API.media_kind` 和 `API.wecom_message_id`。网关只传值，参数由应用维护。 [ADP 应用变量说明](https://cloud.tencent.com/document/product/1759/122457) · [ADP 代码节点](https://cloud.tencent.com/document/product/1759/112967)
+
+网关在同一轮 V2 请求里发送以下两项。两处 `PIC_URL` 都是原始回调地址。V2 请求字段名省去 `API.` 前缀。 [ADP HTTP SSE 契约](https://cloud.tencent.com/document/product/1759/129202)
+
+```json
+{
+  "Contents": [
+    {"Type": "image", "Image": {"Url": "PIC_URL"}},
+    {"Type": "custom_variables", "CustomVariables": {
+      "media_url": "PIC_URL", "media_kind": "image", "wecom_message_id": "123456789"
+    }}
+  ]
+}
+```
+
+以下 Python 代码节点仅用于获准的合成图片联调。可给测试节点另设 `expected_url_sha256` 字符串输入，填入在受控回调侧计算的原始 URL 摘要，用布尔值核对两端收到同一条地址。节点输出 `parameter_received`、`url_matches`、`download_ok` 和 `bytes_read`，业务回复只引用不含敏感值的验收结果。示例禁用重定向，限制单次读取为 20 MiB，并把请求异常映射为固定状态。请将节点限于本轮受信图片变量，外网访问能力以目标节点实际运行结果为准。 [ADP 代码节点运行环境](https://cloud.tencent.com/document/product/1759/112967)
+
+```python
+from hashlib import sha256
+from hmac import compare_digest
+
+import requests
+
+
+def main(params: dict) -> dict:
+    url = params.get("input")
+    received = (isinstance(url, str) and url.lower().startswith("https://")
+                and params.get("media_kind") == "image" and bool(params.get("message_id")))
+    result = {"parameter_received": received, "url_matches": None,
+              "download_ok": False, "bytes_read": 0}
+    if not received:
+        return result
+    expected = params.get("expected_url_sha256")
+    if isinstance(expected, str) and expected:
+        result["url_matches"] = compare_digest(sha256(url.encode("utf-8")).hexdigest(), expected)
+        if not result["url_matches"]:
+            return result
+    try:
+        with requests.get(url, timeout=(3, 8), stream=True, allow_redirects=False) as response:
+            if response.status_code != 200 or not response.headers.get("Content-Type", "").startswith("image/"):
+                return result
+            count = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                count += len(chunk)
+                if count > 20 * 1024 * 1024:
+                    return result
+            result.update(download_ok=count > 0, bytes_read=count)
+    except requests.RequestException:
+        pass
+    return result
+```
+
+在实际目标代码节点确认 `requests` 安装和公网访问，检查运行详情的访问权限。勿把 URL、变量原值、请求异常文本或签名输出到普通日志、回复节点和用户消息。视觉模型是否正确识别图片、节点输入是否匹配、节点是否下载成功是三项独立验收。按 [docs/wecom-integration/03_多类型入站与媒体转发.md](../wecom-integration/03_多类型入站与媒体转发.md#服务器联调清单) 记录状态。
+
 ## 执行 V2 场景
 
 在 [运行指南](01_集成探针运行与验收.md) 定义的 `probe` 函数下执行。将尖括号参数替换为 `probe objects` 显示的别名，避免在终端参数粘贴 URL 和密钥。

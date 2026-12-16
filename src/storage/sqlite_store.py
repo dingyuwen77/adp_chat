@@ -22,7 +22,7 @@ from core.models import ChatError
 from wecom.models import InboundMessage, is_employee_id
 
 from .messages import BUSY_NOTICE, UPDATE_FIELDS, message_key, storage_error, transition
-from .schema import ACTIVE, RETENTION, SEND_OPEN, UNFINISHED, initialize_schema
+from .schema import ACTIVE, LEGACY_SCHEMA_VERSIONS, RETENTION, SEND_OPEN, UNFINISHED, initialize_schema
 
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -51,11 +51,14 @@ def _open_reader(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _record(row: sqlite3.Row | None) -> dict | None:
+def _record(row: sqlite3.Row | None, *, include_pic_url=False) -> dict | None:
     """把索引列和独立结果字段还原为网关编排使用的记录。"""
     if row is None:
         return None
     result = dict(row)
+    if not include_pic_url:
+        result.pop("pic_url", None)
+        result.pop("pic_url_invalid", None)
     result["receive_sequence"] = result.pop("id")
     result.pop("send_user")
     result["create_time"] = int(result["create_time"])
@@ -126,7 +129,12 @@ class MessageStore:
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            pass
+            # 先读取旧版本并生成备份，成功前连 journal_mode 都不修改。
+            with closing(_open_reader(self.path)) as reader:
+                version = reader.execute("PRAGMA user_version").fetchone()[0]
+            if version in LEGACY_SCHEMA_VERSIONS:
+                from .maintenance import backup_database
+                backup_database(self.path, self.path.with_name(f"{self.path.name}.v{version}-{uuid4().hex}.bak"))
         else:
             os.close(fd)
         self._writer = sqlite3.connect(self.path, isolation_level=None, timeout=_BUSY_TIMEOUT_SECONDS)
@@ -135,10 +143,6 @@ class MessageStore:
             raise storage_error("wal_unavailable")
         self._writer.execute("PRAGMA synchronous = FULL")
         self._writer.execute("PRAGMA foreign_keys = ON")
-        if self._writer.execute("PRAGMA user_version").fetchone()[0] == 1:
-            # 独占进程锁覆盖备份及模式切换，备份失败时不修改旧表。
-            from .maintenance import backup_database
-            backup_database(self.path, self.path.with_name(f"{self.path.name}.v1-{uuid4().hex}.bak"))
         with self._transaction():
             initialize_schema(self._writer, self.config)
 
@@ -343,6 +347,8 @@ class MessageStore:
             "conversation_id": identity.conversation_id, "msg_id": message.msg_id,
             "create_time": str(message.create_time), "content": message.content,
             "msg_type": message.msg_type, "media_id": None if busy else message.media_id,
+            "pic_url": None if busy else message.pic_url,
+            "pic_url_invalid": int(not busy and message.pic_url_invalid),
             "filename": None if busy else message.filename,
             "environment": self.config.gateway_environment, "received_at": now, "updated_at": now,
             "adp_state": "REJECTED_USER_BUSY" if busy else "RECEIVED",
@@ -358,9 +364,10 @@ class MessageStore:
         return _record(row), True
 
     @staticmethod
-    def _get(connection, key: str) -> dict | None:
+    def _get(connection, key: str, *, include_pic_url=False) -> dict | None:
         """按去重索引读取单条持久事实。"""
-        return _record(connection.execute("SELECT * FROM gateway_messages WHERE message_key = ?", (key,)).fetchone())
+        row = connection.execute("SELECT * FROM gateway_messages WHERE message_key = ?", (key,)).fetchone()
+        return _record(row, include_pic_url=include_pic_url)
 
     def get(self, key: str) -> dict | None:
         """同步读取已提交版本，供现有离线检查及隔离测试使用。"""
@@ -433,11 +440,14 @@ class MessageStore:
 
     def _update(self, key, expected_version, changes):
         """提交条件包含原版本与双状态，缓存中的旧任务不能重复取得网络执行权。"""
-        previous = self._get(self._writer, key)
+        previous = self._get(self._writer, key, include_pic_url=True)
         if previous is None or previous["record_version"] != expected_version or not set(changes) <= UPDATE_FIELDS:
             raise storage_error("version_conflict")
         record = transition(previous, changes, _timestamp())
         values = {"record_version": record["record_version"], "updated_at": record["updated_at"]}
+        for field in ("pic_url", "pic_url_invalid"):
+            if record[field] != previous[field]:
+                values[field] = record[field]
         for field, value in changes.items():
             if field in _JSON_FIELDS:
                 values[f"{field}_json"] = json.dumps(value, ensure_ascii=False) if value is not None else None
@@ -451,6 +461,8 @@ class MessageStore:
         )
         if updated.rowcount != 1:
             raise storage_error("version_conflict")
+        record.pop("pic_url")
+        record.pop("pic_url_invalid")
         return record
 
     def update(self, key: str, *, expected_version: int, **changes) -> dict:
@@ -490,16 +502,16 @@ class MessageStore:
             raise
 
     @staticmethod
-    def _by_state(reader, column, state, limit, after):
+    def _by_state(reader, column, state, limit, after, include_pic_url=False):
         """按状态索引及单调接收序号取页，仅允许调用处给出的内部列名。"""
-        return [_record(row) for row in reader.execute(
+        return [_record(row, include_pic_url=include_pic_url) for row in reader.execute(
             f"SELECT * FROM gateway_messages WHERE {column} = ? AND id > ? ORDER BY id LIMIT ?",
             (state, after, limit),
         )]
 
     async def received(self, limit: int, *, after=0) -> list[dict]:
-        """读取新 ADP 意图，历史记录不进入调度查询。"""
-        return await asyncio.wrap_future(self._submit_read(self._by_state, "adp_state", "RECEIVED", limit, after))
+        """只在调度首次提交时读取尚未消费的 PicUrl。"""
+        return await asyncio.wrap_future(self._submit_read(self._by_state, "adp_state", "RECEIVED", limit, after, True))
 
     async def recovery_page(self, column, state, *, after=0, limit=64) -> list[dict]:
         """只分页读取指定恢复状态，避免将全部持久记录加载进内存。"""
@@ -556,7 +568,7 @@ class MessageStore:
             redacted = self._writer.execute(
                 f"""UPDATE gateway_messages
                     SET redacted = 1, content = NULL, notification = NULL, adp_result_json = NULL,
-                        media_id = NULL, filename = NULL, completion_notice = NULL,
+                        media_id = NULL, filename = NULL, completion_notice = NULL, pic_url = NULL, pic_url_invalid = 0,
                         record_version = record_version + 1
                     WHERE id IN (
                         SELECT id FROM gateway_messages WHERE {RETENTION} AND redacted = 0
