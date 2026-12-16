@@ -3,7 +3,7 @@ schema: coding-change/v1
 id: "CHG-20261211-180000-integration-probe"
 title: "阶段 0 全类型入站及 ADP 集成探针"
 level: L3
-status: ready_for_review
+status: done
 owner: "dingyuwen77"
 branch: "feat/wecom-inbound-media"
 created: 2026-12-11
@@ -35,7 +35,7 @@ data_changes: []
 
 | 证据 | 事实 | 来源 |
 | --- | --- | --- |
-| E1 | 探针 8 项定向回归已在 Windows 和 Linux 运行。真实企微素材和 ADP V2 样本的状态以操作页记录为准。 | [验收记录](../../../../docs/integration-probe/01_集成探针运行与验收.md) |
+| E1 | 探针 8 项定向回归已在 Windows 和 Linux 运行。真实企微素材和 ADP V2 样本的状态以操作页记录为准。 | [验收记录](../../../../../docs/integration-probe/01_集成探针运行与验收.md) |
 
 # 目标、成功标准与非目标
 
@@ -94,3 +94,5 @@ data_changes: []
 # 完成证据与状态
 
 探针 8 项定向回归已在 Windows 和 Linux 运行。真实企微素材和 ADP V2 样本的状态以操作页记录为准。 真实 COS、多类型平台支持及文件收集目标工作流按阶段报告保留为 BLOCKED 或 NOT_TESTED。 GitHub PR 和主分支 CI 提供版本交付证据，生产发布不在本次范围。
+
+合入 PR #45，主分支提交 f7dc196e39a746ec15a7699b0f28e422c321d77d。PR CI 49233432114 及该合并提交的主分支 CI 49233733445 均通过。现场待验事项留在正式验收文档。
