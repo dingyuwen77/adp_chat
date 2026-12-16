@@ -1,28 +1,38 @@
 """单实例后台转发：获准消息首次执行，armed恢复一律未知，不按ADP配额排队。"""
 
 import asyncio
+import json
+import re
 from logging import DEBUG
 from time import perf_counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
+from html import unescape
+from urllib.parse import unquote, unquote_plus, urlsplit
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from adp.async_client import ADPOutcome, unknown_outcome
-from adp.content_mapper import MEDIA_LABELS, contents_for
+from adp.content_mapper import MEDIA_LABELS, contents_for, pic_url_contents
 from core.logging import log_adp_answer, log_writer_metrics
 from core.media_errors import MediaError
 from core.models import ChatError
 from core.outbound import OutboundProgress
-from wecom.models import MEDIA_KINDS
+from wecom.models import MEDIA_KINDS, valid_media_id, valid_pic_url
 from wecom.sender import SendOutcome, WeComSender, unknown_send
 
 
 _DISPATCH_BATCH = 64
 _MAINTENANCE_SECONDS = 60
+_PIC_CREDENTIAL_NAME = re.compile(
+    r"(?:^|[^a-z0-9])(?:sig|sign|auth|key)(?:$|[^a-z0-9])|"
+    r"signature|token|credential|secret|authorization|ticket|password|accesskey|apikey|sessionkey", re.I,
+)
 _PREPARE_NOTICES = {
     "unsupported_message": "当前暂不支持这类消息。",
     "media_disabled": "当前尚未开通附件转交。",
+    "image_pic_url_missing": "未收到图片地址，图片未转交 AI 助手。请重新发送。",
+    "image_pic_url_invalid": "收到的图片地址格式无效，图片未转交 AI 助手。请重新发送。",
     "media_expired": "附件已失效，请重新发送。",
     "media_download_failed": "未能获取您发送的附件，请重新发送。",
     "media_download_rejected": "企微素材未能下载，请重新发送。",
@@ -37,6 +47,28 @@ _PREPARE_NOTICES = {
     "cos_integrity_mismatch": "附件存储后的内容校验失败，未转交 AI 助手。",
     "media_prepare_timeout": "附件准备超时，未转交 AI 助手。",
 }
+
+
+def _hide_pic_url_echo(outcome, pic_url):
+    """拦截 ADP 对输入链接的回显，避免落入结果、通知和出站图片下载。"""
+    parsed = urlsplit(pic_url)
+    rendered = unquote(unescape(json.dumps(asdict(outcome), ensure_ascii=False)))
+    # 上游可能只回显签名值。按凭据字段识别，避免把 format 等普通参数当作全文过滤条件。
+    tokens = set()
+    for param in parsed.query.split("&"):
+        name, _, value = param.partition("=")
+        if value and _PIC_CREDENTIAL_NAME.search(unquote(name)):
+            tokens.update((unquote(value), unquote_plus(value)))
+    authority = rf"(?i:https?://{re.escape(parsed.hostname)})(?::(?:443|80))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9-]|:[0-9])"
+    echo = re.search(authority + re.escape(unquote(parsed.path)), rendered) or any(
+        re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", rendered) for token in tokens if token.strip()
+    )
+    if not echo:
+        return outcome
+    notice = "ADP 已处理图片，回复中的原始图片地址已隐藏。"
+    result = replace(outcome.result, text=notice, reply_contents=(), record_id=None) if outcome.result else None
+    error = {"code": "response_metadata_redacted", "provider_code": None} if outcome.error else None
+    return ADPOutcome(outcome.state, notice, result=result, error=error)
 
 
 class GatewayWorker:
@@ -317,6 +349,9 @@ class GatewayWorker:
             self.events.emit("adp.started", armed, attempt=1)
             started = perf_counter()
             outcome = await self.adp.request({**armed, "contents": contents} if contents is not None else armed)
+            pic_url = record.get("pic_url")
+            if pic_url and contents and contents[0].get("Image", {}).get("Url") == pic_url:
+                outcome = _hide_pic_url_echo(outcome, pic_url)
             await self._finish(armed, outcome, duration_ms=round((perf_counter() - started) * 1000, 3))
         except asyncio.CancelledError:
             # 异步写入已等待事务结束。读回落盘状态，再决定是否仍需 UNKNOWN。
@@ -350,6 +385,15 @@ class GatewayWorker:
             return None
         if kind == "unknown":
             raise MediaError("unsupported_message")
+        if kind == "image":
+            pic_url = record.get("pic_url")
+            if valid_pic_url(pic_url):
+                return pic_url_contents(pic_url, record["msg_id"])
+            if not (self.media is not None and valid_media_id(record.get("media_id"))):
+                if pic_url is not None or record.get("pic_url_invalid"):
+                    raise MediaError("image_pic_url_invalid")
+                if not valid_media_id(record.get("media_id")):
+                    raise MediaError("image_pic_url_missing")
         asset = None
         if kind in MEDIA_KINDS:
             if self.media is None:

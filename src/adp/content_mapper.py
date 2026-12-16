@@ -6,6 +6,16 @@ import json
 MEDIA_LABELS = {"image": "图片", "voice": "语音", "video": "视频", "file": "文件"}
 
 
+def pic_url_contents(pic_url: str, msg_id: str) -> list[dict]:
+    """同一原始 URL 同时作为视觉输入和应用 API 变量。"""
+    return [
+        {"Type": "image", "Image": {"Url": pic_url}},
+        {"Type": "custom_variables", "CustomVariables": {
+            "media_url": pic_url, "media_kind": "image", "wecom_message_id": msg_id,
+        }},
+    ]
+
+
 def contents_for(record, asset, mode):
     """出站之前选定协议，应用未配置原生文件时转交结构化 URL。"""
     if asset is None:

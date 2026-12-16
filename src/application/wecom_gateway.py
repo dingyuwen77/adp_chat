@@ -12,7 +12,7 @@ from core.logging import log_conversation
 from core.models import ChatError
 from storage.sqlite_store import MessageStore
 from wecom.crypto import WeComCrypto, invalid_callback, parse_xml, xml_field
-from wecom.models import MEDIA_KINDS, InboundMessage, is_employee_id, valid_media_id
+from wecom.models import MEDIA_KINDS, InboundMessage, is_employee_id, valid_media_id, valid_pic_url
 
 
 def _optional(inner, name, limit):
@@ -93,8 +93,19 @@ class WeComGateway:
             self.events.emit("wecom.inbound.unsupported", attributes={"action": "detected"})
             if inner.find("MsgId") is None or inner.find("CreateTime") is None:
                 return None
-        media_id = filename = content = None
-        if kind in MEDIA_KINDS:
+        media_id = filename = content = pic_url = None
+        pic_url_invalid = False
+        if kind == "image":
+            element = inner.find("PicUrl")
+            if element is not None:
+                if not len(element) and valid_pic_url(element.text):
+                    pic_url = element.text
+                else:
+                    pic_url_invalid = True
+            element = inner.find("MediaId")
+            if element is not None and not len(element) and valid_media_id(element.text):
+                media_id = element.text
+        elif kind in MEDIA_KINDS:
             media_id = _optional(inner, "MediaId", 512)
             if media_id is None and not self.config.inbound_media_enabled:
                 self.events.emit("wecom.inbound.unsupported", attributes={"action": "missing_media_id"})
@@ -111,7 +122,7 @@ class WeComGateway:
         if not re.fullmatch(r"[0-9]{1,32}", msg_id) or not re.fullmatch(r"[0-9]{1,20}", created):
             raise invalid_callback()
         message = InboundMessage(self.config.corp_id, self.config.agent_id, user_id, msg_id, content, int(created),
-                                 kind, media_id, filename)
+                                 kind, media_id, filename, pic_url_invalid=pic_url_invalid, pic_url=pic_url)
         if not message.valid_content():
             raise invalid_callback()
         return message

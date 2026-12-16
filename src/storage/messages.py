@@ -45,6 +45,8 @@ def transition(previous: dict, changes: dict, updated_at: str) -> dict:
             or (previous["request_id"] is not None and record["request_id"] != previous["request_id"])
             or (send != before_send and send not in SEND_TRANSITIONS.get(before_send, set()))):
         raise storage_error("invalid_transition")
+    if after != "RECEIVED":
+        record.update(pic_url=None, pic_url_invalid=0)
     try:
         _validate(record)
     except (ValueError, TypeError, KeyError, AttributeError):

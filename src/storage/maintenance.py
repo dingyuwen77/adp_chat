@@ -12,7 +12,7 @@ from time import monotonic
 from core.models import ChatError
 
 from .messages import storage_error
-from .schema import SCHEMA_VERSION
+from .schema import SUPPORTED_SCHEMA_VERSIONS
 from .sqlite_store import _open_reader
 
 
@@ -26,7 +26,7 @@ def has_message_history(path: Path, *, required=False) -> bool:
         return False
     try:
         with closing(_open_reader(path)) as reader:
-            if reader.execute("PRAGMA user_version").fetchone()[0] not in {1, SCHEMA_VERSION}:
+            if reader.execute("PRAGMA user_version").fetchone()[0] not in SUPPORTED_SCHEMA_VERSIONS:
                 raise storage_error("unsupported_schema")
             return bool(reader.execute(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name = 'gateway_messages' AND seq > 0)"
@@ -41,7 +41,7 @@ def check_database(path: Path) -> dict:
         with closing(_open_reader(path)) as reader:
             version = reader.execute("PRAGMA user_version").fetchone()[0]
             check = reader.execute("PRAGMA integrity_check").fetchall()
-            if version not in {1, SCHEMA_VERSION} or len(check) != 1 or check[0][0] != "ok":
+            if version not in SUPPORTED_SCHEMA_VERSIONS or len(check) != 1 or check[0][0] != "ok":
                 raise storage_error("integrity_check_failed")
     except (sqlite3.Error, OSError):
         raise storage_error("integrity_check_failed") from None

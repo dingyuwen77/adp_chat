@@ -248,10 +248,10 @@ class CallbackTests(unittest.TestCase):
         self.assertEqual(self.client.post("/wecom/callback", content=b"x" * 65537).status_code, 413)
         self.assertEqual(read_messages(self.config), [])
 
-    def test_nontext_and_events_are_acknowledged_without_adp_or_occupation(self):
-        """非文字业务不冒充聊天消息，也不产生忙碌占用。"""
+    def test_media_without_reference_and_events_acknowledge_without_occupation(self):
+        """缺少 MediaId 的语音与系统事件仍不占用员工的 ADP 执行位。"""
         with patch("adp.sse.open_request") as network:
-            for kind in ("image", "event"):
+            for kind in ("voice", "video", "file", "event"):
                 self.assertEqual(self.post(self.xml(kind=kind)).status_code, 200)
             network.assert_not_called()
         self.assertEqual(read_messages(self.config), [])
