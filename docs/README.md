@@ -23,6 +23,8 @@
 
 全类型消息入站的实测结果和下一步见 [docs/integration-probe/01_集成探针运行与验收.md](integration-probe/01_集成探针运行与验收.md#阶段-0-进度与下一步)。文件收集的配置和验收步骤见 [docs/integration-probe/02_ADP测试工作流.md](integration-probe/02_ADP测试工作流.md)。
 
+需要在 ADP 中下载企微图片原字节、作为真实邮件附件发送时，按 [docs/integration-probe/03_企业微信图片下载与邮件附件实操.md](integration-probe/03_企业微信图片下载与邮件附件实操.md) 配置并逐步验收。
+
 接续多类型入站开发时，先读[最新状态和续办步骤](wecom-integration/03_多类型入站与媒体转发.md#下一轮开发从这里接续)，再按同页配置及验收步骤联调。
 
 1. [docs/wecom-integration/02_实施路线图.md](wecom-integration/02_实施路线图.md)：阶段 A～E 已交付证据与 F 真实联调剩余验收。
